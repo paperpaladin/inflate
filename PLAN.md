@@ -41,7 +41,11 @@ Ranked by how little control I have over them, most independent first:
 ## Non-goals
 
 - zlib/RFC 1950 framing, raw headerless DEFLATE, or the zip container.
-- Streaming. Whole input and whole output live in memory, deliberately.
+- Streaming as an interface: no `-c` chunked API, no callbacks, stdin to
+  stdout only. The decoder's output does stream through the 32K window as of
+  item 23, because the alternative was needing 10GB of RAM for a 10GB member,
+  and milestone 2 is taking the rest of it. What stays out of scope is a
+  caller-driven streaming API.
 - Beating gzip on ratio or speed. Being *accepted by* gzip is the goal.
 - File arguments, `-k`, `-f`, timestamp or filename preservation, `-1`..`-9`
   actually selecting anything.
@@ -189,28 +193,95 @@ Ranked by how little control I have over them, most independent first:
 
 ### Milestone 2 - stop holding whole files in memory
 
-- [ ] 23 stream the decoder through a 32K ring buffer
+- [x] 23 stream the decoder through a 32K ring buffer
       why: output currently grows without bound, so a 10GB member needs 10GB.
       The window is 32K; nothing older is reachable.
+      done: output goes through a 32768-byte ring and leaves as the ring
+      fills. Peak RSS decoding a 1GB member of zeros: 1050964 KB -> 2404 KB,
+      and 256MB of repeated text 264244 KB -> 2144 KB. On 100MB of urandom it
+      is 206148 KB -> 103776 KB, because the input is still read whole; what
+      is left is linear in the compressed size and constant in the
+      decompressed size, and the remaining half is marked as a shortcut in
+      main rather than claimed.
+      Output is byte-identical to the buffered decoder for all 120 streams
+      both versions accept (12 fixtures x 9 levels, 10 boundary streams, a
+      concatenated pair, one mutant). Of 428 both refuse, the new one writes
+      the prefix it had decoded in 306 where the old one wrote nothing.
+      Found a real bug on the way, which is why the window is per-member
+      state: the bounds check was dist > o->n against the whole output, so a
+      back-reference in member 2 could reach into member 1. gzip -d refuses
+      such a stream and this decoder produced three bytes and exited 0. It is
+      case ten of the hand-built set now; no gzip output reaches it.
+      Took incremental CRC-32 and a per-member byte count with it, which was
+      item 25's decoder half: a streaming decoder cannot checksum a buffer it
+      no longer has. 25 is now the encoder's half alone.
+      The boundary cases were built rather than hoped for, and the decoder
+      counts what the corpus reaches so the assertions cannot pass vacuously:
+      over the corpus at -9, 500463 matches, 7296 overlapping, 139 copies
+      wrapping on the read side, 163 on the write side, 72 of 73 stored
+      blocks spanning the wrap, and 0 at a distance of exactly 32768, which
+      the corpus CANNOT reach because zlib's matcher stops at 32506. Ten
+      hand-built valid streams reach it 3 times and cover each of the other
+      cases; gzip -d has to agree with the expected bytes for all ten.
+      23 mutants: 20 killed, 3 survivors recorded in the README. Three of the
+      20 died only after the suite was strengthened, and those are the
+      interesting ones. Checking the distance against WIN rather than against
+      the member, and not clearing the history between members, both leave
+      every stream refused, by the CRC-32, after the ring has been copied out
+      of; they die once the hand-built streams assert WHICH rule was broken
+      rather than only exit 1. The same change killed all three mutants this
+      README had listed as surviving for months.
+      Deleting the exact-window growth step PASSED the first `make overread`,
+      because any sanitizer report at all exits 86 and that was all the gate
+      asked. It now also requires the exactly sized build to decode cleanly
+      and the two planted builds to disagree.
+      The ring is the sanitizer blind spot in its purest form: 32768 bytes
+      allocated, `have` bytes valid, so a read past the data stays inside the
+      allocation. Measured, with the same planted read: invisible in the
+      plain build, heap-buffer-overflow in the exactly sized one. Storage
+      class is not the axis, which four planted reads in a scratch program
+      settled: over-allocated heap, a standalone static array and a fixed
+      member of a static struct are all blind one byte past the data.
+      Also found that the text fixture has quietly changed character. It is
+      twenty copies of inflate.c, which has grown past 32768 bytes, so the
+      copies no longer match each other: 37:1 has become 3:1 and the ratio
+      bound's margin has gone from 2.7% to 0.23%. That killed the documented
+      lazy-matcher survivor by accident, and it will keep happening while a
+      fixture is built out of the repository.
 - [ ] 24 stream the encoder, replacing prev[] with a window-sized ring
       why: `prev[]` is one slot per input byte, so compressing costs 4N on top
       of the input. A ring makes it constant.
-- [ ] 25 incremental CRC-32 and ISIZE instead of one pass at the end
-      why: both currently require the whole buffer to still be present, which
-      is the last thing pinning the design to whole-file-in-memory.
+- [ ] 25 incremental CRC-32 and ISIZE in the encoder, and read the input in
+      pieces instead of whole
+      why: the decoder's half of this came with item 23, because a streaming
+      decoder cannot checksum a buffer it no longer holds. What is left is the
+      encoder, which still calls crc32b over the whole input at the end, and
+      the input read in main, which is now the only reason decoding a 10GB
+      member needs 10GB of anything. Both are marked as shortcuts in the
+      source.
 
 ### Milestone 3 - close the testing gaps the mutation sweep found
 
-- [ ] 26 make the three surviving mutants fail, starting by sizing the input
-      buffer exactly
-      why: deleting the stored-length check, the EOB check, or the
-      repeat-with-no-previous check still leaves the suite green. The 64KB
-      allocation granularity is what hides the first one from ASan, so exact
-      sizing turns a documented weakness into a caught bug. Documented in the
-      README is not the same as fixed.
-- [ ] 27 assert on stderr content, not just exit status
-      why: several checks only improve the error message, and the suite cannot
-      currently tell a good diagnosis from a vague one.
+- [ ] 26 size the input buffer exactly, so the stored-length overread is SEEN
+      and not merely caught
+      why: all three of those mutants die now, and this item is no longer
+      about them. Asserting the diagnosis on the hand-built streams (item 23)
+      kills the stored-length check, the EOB check and the
+      repeat-with-no-previous check, because a decoder that has lost a bounds
+      check is still refused by the CRC-32 a moment later and the suite can
+      now tell those two refusals apart. What is left is the memory: deleting
+      the stored-length check is a real heap overread and ASan still says
+      nothing, because the input buffer grows in 64KB steps and the bogus read
+      lands in that slack. Caught on the message is a weaker instrument than
+      seen by the sanitizer, and the window already has the pattern to copy in
+      INFLATE_WINDOW_EXACT and `make overread`.
+- [ ] 27 assert on stderr content for the rest of the suite
+      why: the ten hand-built streams each assert the diagnosis now, and the
+      nine refusal cases assert that a position is in the message, both from
+      item 23. That left three mutants dead that had survived for months,
+      so the remaining uses of exit status alone are worth the same treatment:
+      the eight malformed streams in section 6 assert a position but not a
+      reason, and the mutation tally only asserts that a position is present.
 - [ ] 28 run the mutation sweep from `make`
       why: it found three real problems and currently lives in my shell
       history, which means it will rot. Raised in priority by item 19: the

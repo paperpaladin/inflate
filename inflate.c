@@ -40,6 +40,12 @@ static void bwrite(Buf *b, const void *s, size_t n) {
 	b->n += n;
 }
 
+/* The DEFLATE window. Not a tuning constant: RFC 1951 caps a back-reference
+ * distance at 32768, so a ring of exactly this size is the smallest thing that
+ * can serve every reference the format permits, and nothing older is reachable
+ * at all. The encoder uses it as its match-search limit for the same reason. */
+#define WIN 32768
+
 /* ------------------------------------------------------- RFC 1951 tables */
 
 static const uint16_t lbase[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
@@ -71,10 +77,14 @@ static void crcinit(void) {
 		crctab[i] = c;
 	}
 }
-static uint32_t crc32b(const uint8_t *p, size_t n) {
-	uint32_t c = 0xFFFFFFFFu;
+/* Incremental, because the decoder no longer has the whole member to hand: it
+ * checksums each run of bytes as that run leaves the ring. */
+static uint32_t crcup(uint32_t c, const uint8_t *p, size_t n) {
 	for (size_t i = 0; i < n; i++) c = crctab[(c ^ p[i]) & 0xff] ^ (c >> 8);
-	return c ^ 0xFFFFFFFFu;
+	return c;
+}
+static uint32_t crc32b(const uint8_t *p, size_t n) {
+	return crcup(0xFFFFFFFFu, p, n) ^ 0xFFFFFFFFu;
 }
 
 /* ============================================================== DECODER */
@@ -148,8 +158,138 @@ static void fixinit(void) {
 	hbuild(&fixdist, l, 32);
 }
 
-/* Appends one raw DEFLATE stream to o. Returns NULL on success, else why. */
-static const char *inflate_raw(Br *b, Buf *o) {
+/* ------------------------------------------------------- the 32K window */
+
+/*
+ * All the memory the decoder keeps, whatever the member's size: one ring of
+ * WIN bytes, written out as it fills. Output used to accumulate in a Buf, so a
+ * 10GB member needed 10GB.
+ *
+ * A ring is the shape that turns a sanitizer off: the allocation is 32768
+ * bytes from the first byte decoded, the valid data is however much has been
+ * written, and a read past the data therefore stays inside the allocation
+ * where ASan has nothing to report. Measured, not assumed, and the storage
+ * class makes no difference to it: heap, a standalone static array and a fixed
+ * member of a static struct are all blind to a read one byte past the data,
+ * while an exactly sized allocation and the end of a whole static array are
+ * both reported. INFLATE_WINDOW_EXACT sizes the ring to the bytes actually
+ * written, and `make overread` plants the read and requires it to be seen.
+ */
+typedef struct {
+	uint8_t *w;      /* the ring: WIN bytes, or exactly `have` under EXACT */
+	size_t cap;      /* what is allocated at w */
+	size_t pos;      /* ring index of the next byte to write, < WIN */
+	size_t sent;     /* ring index of the first byte not yet written out */
+	size_t have;     /* history bytes this member can reach back over */
+	size_t total;    /* bytes this member has produced */
+	size_t done;     /* bytes all members have produced, for error positions */
+	uint32_t crc;    /* running CRC-32 of this member, before the final xor */
+	FILE *f;
+} Win;
+
+/* Counters for the four cases that only exist because the window is a ring.
+ * Printed when INFLATE_STATS is set in the environment, because an assertion
+ * about a boundary is worth nothing until something says the input reaches it.
+ * gzip's own matcher stops at distance 32506, so the corpus cannot reach
+ * dist == 32768 and only a hand-built stream can; that is measured in
+ * t/run.sh rather than taken on trust. */
+static struct {
+	unsigned long match, overlap, distwin, wrapsrc, wrapdst, stored, storedwrap;
+	size_t maxdist;
+} st;
+
+#ifdef INFLATE_WINDOW_EXACT
+static void wgrow(Win *o, size_t need) {
+	if (need <= o->cap) return;
+	uint8_t *q = realloc(o->w, need);
+	if (!q) die("out of memory");
+	o->w = q;
+	o->cap = need;
+}
+#else
+#define wgrow(o, need) ((void)(o), (void)(need))
+#endif
+
+/* Hand the ring's unwritten part to the sink, checksumming it on the way. */
+static void wflush(Win *o) {
+	size_t n = o->pos - o->sent;
+	if (!n) return;
+	o->crc = crcup(o->crc, o->w + o->sent, n);
+	if (fwrite(o->w + o->sent, 1, n, o->f) != n) die("write error on stdout");
+	o->sent = o->pos;
+}
+
+/* Each gzip member is its own DEFLATE stream, so member 2 cannot reach back
+ * into member 1's output. gzip -d refuses a stream that tries; this decoder
+ * accepted one until the window became per-member state. */
+static void wmember(Win *o) {
+	wflush(o);
+	o->pos = o->sent = o->have = o->total = 0;
+	o->crc = 0xFFFFFFFFu;
+#ifdef INFLATE_WINDOW_EXACT
+	uint8_t *q = realloc(o->w, 1);
+	if (q) { o->w = q; o->cap = 1; }
+#endif
+}
+
+static void wput(Win *o, unsigned v) {
+	if (o->pos == WIN) { wflush(o); o->pos = o->sent = 0; }
+	wgrow(o, o->pos + 1);
+	o->w[o->pos++] = (uint8_t)v;
+	if (o->have < WIN) o->have++;
+	o->total++;
+	o->done++;
+#ifdef INFLATE_PLANT_OVERREAD
+	/* Compiled only by `make overread`: one byte past the data, still inside
+	 * the ring. Guarded on have < WIN so it is genuinely past the data rather
+	 * than past the allocation, which any build would catch. */
+	if (o->have < WIN) { volatile uint8_t x = o->w[o->have]; (void)x; }
+#endif
+}
+
+/* A stored block's bytes, in runs that stop at the wrap. */
+static void wcopy(Win *o, const uint8_t *p, size_t n) {
+	st.stored++;
+	if (o->pos + n > WIN) st.storedwrap++;
+	while (n) {
+		if (o->pos == WIN) { wflush(o); o->pos = o->sent = 0; }
+		size_t k = WIN - o->pos < n ? WIN - o->pos : n;
+		wgrow(o, o->pos + k);
+		memcpy(o->w + o->pos, p, k);
+		o->pos += k;
+		p += k;
+		n -= k;
+		o->total += k;
+		o->done += k;
+		o->have = o->have + k < WIN ? o->have + k : WIN;
+	}
+}
+
+/* A back-reference. dist has been checked against have by the caller.
+ *
+ * Byte at a time, deliberately: len > dist is the run-length case DEFLATE
+ * leans on, where source and destination overlap and both memcpy and memmove
+ * give the wrong answer. dist == WIN puts the source index on the write index,
+ * so every byte is read immediately before it is overwritten, which is exactly
+ * what a distance of 32768 means. */
+static void wmatch(Win *o, size_t dist, unsigned len) {
+	size_t src = (o->pos + WIN - dist) % WIN;
+
+	st.match++;
+	if (dist > st.maxdist) st.maxdist = dist;
+	if (dist == WIN) st.distwin++;
+	if (len > dist) st.overlap++;
+	if (src + len > WIN) st.wrapsrc++;
+	if (o->pos + len > WIN) st.wrapdst++;
+
+	for (unsigned k = 0; k < len; k++) {
+		wput(o, o->w[src]);
+		src = src + 1 == WIN ? 0 : src + 1;
+	}
+}
+
+/* Decodes one raw DEFLATE stream into o. Returns NULL on success, else why. */
+static const char *inflate_raw(Br *b, Win *o) {
 	uint32_t v, final, type;
 
 	for (;;) {
@@ -167,7 +307,7 @@ static const char *inflate_raw(Br *b, Buf *o) {
 			b->i += 4;
 			if ((len ^ 0xffffu) != nlen) return "stored block LEN/NLEN mismatch";
 			if (b->n - b->i < len) return "truncated: stored data";
-			bwrite(o, b->p + b->i, len);
+			wcopy(o, b->p + b->i, len);
 			b->i += len;
 		} else {
 			Huf dynl, dynd;
@@ -227,7 +367,7 @@ static const char *inflate_raw(Br *b, Buf *o) {
 			for (;;) {
 				int s = hdec(b, lt);
 				if (s < 0) return "bad literal/length code";
-				if (s < 256) { bput(o, (unsigned)s); continue; }
+				if (s < 256) { wput(o, (unsigned)s); continue; }
 				if (s == 256) break;
 				s -= 257;
 				if (s >= 29) return "invalid length code (286/287)";
@@ -240,16 +380,12 @@ static const char *inflate_raw(Br *b, Buf *o) {
 				if (rbits(b, dext[d], &v))
 					return "truncated: distance extra bits";
 				size_t dist = dbase[d] + v;
-				if (dist > o->n) return "distance reaches before output start";
-
-				bneed(o, length);
-				size_t from = o->n - dist;
-				/* Byte at a time, deliberately: dist < length is the RLE case
-				 * DEFLATE relies on, where source and destination overlap and
-				 * both memcpy and memmove give the wrong answer. */
-				for (unsigned k = 0; k < length; k++)
-					o->p[o->n + k] = o->p[from + k];
-				o->n += length;
+				/* Against this member's own output, not the stream's: each
+				 * member is a separate DEFLATE stream and cannot reach into
+				 * the one before it. */
+				if (dist > o->have)
+					return "distance reaches before output start";
+				wmatch(o, dist, length);
 			}
 		}
 		if (final) return NULL;
@@ -263,65 +399,70 @@ static uint32_t le32(const uint8_t *p) {
 
 /* gzip framing: header, deflate payload, CRC-32 and ISIZE. Handles the
  * concatenated-member streams `cat a.gz b.gz` produces, because gzip -d does. */
-static const char *gunzip(const uint8_t *p, size_t n, Buf *o) {
-	Br b = {p, n, 0, 0, 0};
+static const char *gunzip(Br *b, Win *o) {
 	int members = 0;
 
 	for (;;) {
-		if (b.i == b.n)
+		if (b->i == b->n)
 			return members ? NULL : "not gzip: empty input";
 		/* Shortest legal member is 10 header + 1 deflate + 8 footer. */
-		if (b.n - b.i < 19)
+		if (b->n - b->i < 19)
 			return members ? "trailing garbage after gzip member"
 			               : "truncated gzip header";
-		if (b.p[b.i] != 0x1f || b.p[b.i + 1] != 0x8b)
+		if (b->p[b->i] != 0x1f || b->p[b->i + 1] != 0x8b)
 			return members ? "trailing garbage after gzip member"
 			               : "not gzip: bad magic";
-		if (b.p[b.i + 2] != 8) return "unsupported compression method";
-		uint8_t flg = b.p[b.i + 3];
+		if (b->p[b->i + 2] != 8) return "unsupported compression method";
+		uint8_t flg = b->p[b->i + 3];
 		if (flg & 0xe0) return "reserved gzip flag bits set";
-		b.i += 10;
+		b->i += 10;
 
 		if (flg & 4) { /* FEXTRA */
-			if (b.n - b.i < 2) return "truncated FEXTRA";
-			size_t xl = b.p[b.i] | (size_t)b.p[b.i + 1] << 8;
-			b.i += 2;
-			if (b.n - b.i < xl) return "truncated FEXTRA";
-			b.i += xl;
+			if (b->n - b->i < 2) return "truncated FEXTRA";
+			size_t xl = b->p[b->i] | (size_t)b->p[b->i + 1] << 8;
+			b->i += 2;
+			if (b->n - b->i < xl) return "truncated FEXTRA";
+			b->i += xl;
 		}
 		if (flg & 8) { /* FNAME: gzip sets this whenever it compresses a file */
-			while (b.i < b.n && b.p[b.i]) b.i++;
-			if (b.i >= b.n) return "truncated FNAME";
-			b.i++;
+			while (b->i < b->n && b->p[b->i]) b->i++;
+			if (b->i >= b->n) return "truncated FNAME";
+			b->i++;
 		}
 		if (flg & 16) { /* FCOMMENT */
-			while (b.i < b.n && b.p[b.i]) b.i++;
-			if (b.i >= b.n) return "truncated FCOMMENT";
-			b.i++;
+			while (b->i < b->n && b->p[b->i]) b->i++;
+			if (b->i >= b->n) return "truncated FCOMMENT";
+			b->i++;
 		}
 		/* shortcut: FHCRC is skipped, not verified. The payload CRC-32 already
 		 * catches corruption; add the header CRC16 if a caller needs to reject
 		 * a bad header before spending time inflating. */
 		if (flg & 2) {
-			if (b.n - b.i < 2) return "truncated FHCRC";
-			b.i += 2;
+			if (b->n - b->i < 2) return "truncated FHCRC";
+			b->i += 2;
 		}
 
-		size_t start = o->n;
-		b.acc = 0;
-		b.cnt = 0;
-		const char *e = inflate_raw(&b, o);
+		wmember(o);
+		b->acc = 0;
+		b->cnt = 0;
+		const char *e = inflate_raw(b, o);
 		if (e) return e;
+		wflush(o);
 
-		/* b.i already points past the last byte the bit reader touched, and
+		/* b->i already points past the last byte the bit reader touched, and
 		 * the footer is byte-aligned, so leftover bits are simply padding. */
-		b.acc = 0;
-		b.cnt = 0;
-		if (b.n - b.i < 8) return "truncated gzip footer";
-		uint32_t want = le32(b.p + b.i), isize = le32(b.p + b.i + 4);
-		b.i += 8;
-		if (crc32b(o->p + start, o->n - start) != want) return "CRC-32 mismatch";
-		if ((uint32_t)(o->n - start) != isize) return "ISIZE mismatch";
+		b->acc = 0;
+		b->cnt = 0;
+		if (b->n - b->i < 8) return "truncated gzip footer";
+		uint32_t want = le32(b->p + b->i), isize = le32(b->p + b->i + 4);
+		b->i += 8;
+		/* Both are checked after the member's bytes have already been written
+		 * out, which is what streaming costs: a stream that turns out to be
+		 * corrupt has produced output. The exit status and the diagnosis are
+		 * then the only thing separating it from a clean decode, so neither is
+		 * optional. gzip -d behaves the same way. */
+		if ((o->crc ^ 0xFFFFFFFFu) != want) return "CRC-32 mismatch";
+		if ((uint32_t)o->total != isize) return "ISIZE mismatch";
 		members++;
 	}
 }
@@ -333,7 +474,6 @@ static const char *gunzip(const uint8_t *p, size_t n, Buf *o) {
 #define NIL 0xffffffffu
 #define MINM 3
 #define MAXM 258
-#define WIN 32768
 /*
  * None of these three is a block size: blocks end where the cost says they
  * should. A chunk is the unit a boundary can fall on, and a block is any run
@@ -938,6 +1078,11 @@ int main(int argc, char **argv) {
 	crcinit();
 	fixinit();
 
+	/* shortcut: the whole input is still read before anything is decoded, so
+	 * a 10GB member needs 10GB of input buffer even though its output no
+	 * longer needs any. Feeding the bit reader from stdin is what removes
+	 * that, and until it does, the decoder's memory is linear in the
+	 * compressed size and constant in the decompressed size. */
 	Buf in = {0};
 	for (;;) {
 		bneed(&in, 1u << 16);
@@ -947,25 +1092,51 @@ int main(int argc, char **argv) {
 	}
 	if (ferror(stdin)) die("read error on stdin");
 
-	Buf out = {0};
-	bneed(&out, 1); /* so out.p is never NULL and pointer arithmetic is defined */
-
 	/* Single exit, and it frees: returning straight out of the error branch
 	 * leaked both buffers on every rejected stream, and LeakSanitizer had been
 	 * reporting it unseen because its exit code is also 1. */
 	int rc = 0;
 	if (dec) {
-		const char *e = gunzip(in.p, in.n, &out);
-		if (e) { fprintf(stderr, "inflate: %s\n", e); rc = 1; }
-	} else {
-		deflate_gz(in.p, in.n, &out);
-	}
+		Win o = {0};
+		/* malloc, not a static or automatic array: see the comment on Win. */
+#ifdef INFLATE_WINDOW_EXACT
+		o.cap = 1;
+#else
+		o.cap = WIN;
+#endif
+		o.w = malloc(o.cap);
+		if (!o.w) die("out of memory");
+		o.f = stdout;
 
-	if (!rc) {
-		if (out.n && fwrite(out.p, 1, out.n, stdout) != out.n) die("write error");
+		Br b = {in.p, in.n, 0, 0, 0};
+		const char *e = gunzip(&b, &o);
+		if (e) {
+			/* A position, not just a reason. The decoder has already written
+			 * o.done bytes by the time it refuses, so "where" is the only way
+			 * to tell a stream that went bad at byte 3 from one that went bad
+			 * after a megabyte of good output. */
+			fprintf(stderr,
+			        "inflate: %s (input byte %zu of %zu, output byte %zu)\n",
+			        e, b.i, b.n, o.done);
+			rc = 1;
+		}
+		if (fflush(stdout)) die("write error on stdout");
+		if (getenv("INFLATE_STATS"))
+			fprintf(stderr, "inflate: stats matches=%lu maxdist=%zu "
+			        "dist32768=%lu overlap=%lu wrapsrc=%lu wrapdst=%lu "
+			        "stored=%lu storedwrap=%lu\n",
+			        st.match, st.maxdist, st.distwin, st.overlap,
+			        st.wrapsrc, st.wrapdst, st.stored, st.storedwrap);
+		free(o.w);
+	} else {
+		Buf out = {0};
+		bneed(&out, 1); /* so out.p is never NULL and the arithmetic is defined */
+		deflate_gz(in.p, in.n, &out);
+		if (out.n && fwrite(out.p, 1, out.n, stdout) != out.n)
+			die("write error");
 		if (fflush(stdout)) die("write error");
+		free(out.p);
 	}
 	free(in.p);
-	free(out.p);
 	return rc;
 }

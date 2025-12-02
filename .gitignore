@@ -3,3 +3,4 @@ inflate-asan
 t/tmp/
 *.o
 *.gz
+inflate-exact
